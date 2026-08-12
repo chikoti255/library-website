@@ -1,0 +1,68 @@
+# Laravel API (php-fpm). Build context is the repository root:
+#   docker build -f deploy/Dockerfile.api .
+#
+# This image serves PHP only. nginx lives in the web image and reaches this
+# container over FastCGI on port 9000 — it never needs the PHP files itself,
+# because SCRIPT_FILENAME is resolved inside *this* container's filesystem.
+
+# ---- Stage 1: PHP platform ---------------------------------------------
+# Both the dependency resolution and the runtime build on this stage, so
+# Composer checks its platform requirements (spatie/image needs ext-exif)
+# against exactly the extension set the app will actually run with.
+FROM php:8.4-fpm-alpine AS base
+
+# install-php-extensions resolves the build- and runtime-library split for us,
+# which is fiddly to get right by hand on Alpine (deleting the -dev packages
+# also deletes the shared libraries the extensions link against).
+COPY --from=mlocati/php-extension-installer:2 /usr/bin/install-php-extensions /usr/local/bin/
+RUN install-php-extensions \
+      pdo_pgsql \
+      gd \
+      exif \
+      zip \
+      bcmath \
+      intl \
+      opcache
+
+WORKDIR /var/www/html
+
+# ---- Stage 2: composer dependencies ------------------------------------
+FROM base AS vendor
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+# Manifests first, so this layer caches until dependencies actually change.
+COPY api/composer.json api/composer.lock ./
+RUN composer install \
+      --no-dev \
+      --no-scripts \
+      --no-autoloader \
+      --prefer-dist \
+      --no-interaction
+
+# Then the source, and the optimised autoloader over the top.
+COPY api/ ./
+RUN composer dump-autoload --no-dev --optimize --classmap-authoritative
+
+# ---- Stage 3: runtime --------------------------------------------------
+FROM base AS runtime
+
+COPY --from=vendor --chown=www-data:www-data /var/www/html ./
+COPY deploy/php-fpm-pool.conf /usr/local/etc/php-fpm.d/zz-app.conf
+COPY deploy/api-entrypoint.sh /usr/local/bin/api-entrypoint
+RUN chmod +x /usr/local/bin/api-entrypoint
+
+# Production PHP defaults (opcache on, display_errors off).
+RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
+
+# storage/ and bootstrap/cache must be writable by the FPM worker user.
+RUN chown -R www-data:www-data storage bootstrap/cache
+
+# fsockopen against our own FPM port is enough to prove the pool is accepting
+# connections — deliberately simple, so the container cannot report itself
+# unhealthy for reasons unrelated to serving requests.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD php -r '$f=@fsockopen("127.0.0.1",9000,$e,$s,3); exit($f?0:1);'
+
+EXPOSE 9000
+ENTRYPOINT ["api-entrypoint"]
+CMD ["php-fpm"]

@@ -1,0 +1,100 @@
+# Production stack for the library website, served at http://<host>/library.
+#
+# Only the web container is published to the host, on WEB_PORT. The host's own
+# nginx (which owns port 80 for DSpace) proxies /library/ to it — see
+# deploy/nginx-library-host.conf.
+#
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+
+name: library
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: library-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      TZ: ${TZ:-Africa/Dar_es_Salaam}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_DATABASE}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Not published to the host: nothing outside this stack needs the database,
+    # and the box already runs another Postgres on 5432.
+    networks: [internal]
+
+  api:
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_OWNER}/library-api:${IMAGE_TAG:-latest}
+    container_name: library-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-Library Website}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: ${APP_KEY}
+      # Public base URL. Laravel builds absolute URLs (media, pagination) from
+      # this, so it must include the /library sub-path.
+      APP_URL: ${APP_URL}
+      FRONTEND_URL: ${APP_URL}
+
+      # Mount point for the API routes. Read by bootstrap/app.php via getenv()
+      # — the php-fpm pool sets clear_env=no so it survives into PHP.
+      API_PREFIX: ${API_PREFIX:-library/api}
+
+      DB_CONNECTION: pgsql
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_DATABASE: ${DB_DATABASE}
+      DB_USERNAME: ${DB_USERNAME}
+      DB_PASSWORD: ${DB_PASSWORD}
+
+      # sync, so there is no separate worker to keep alive. Media conversions
+      # happen during the upload request instead of in the background.
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: database
+      CACHE_STORE: database
+      LOG_CHANNEL: stderr
+      LOG_LEVEL: ${LOG_LEVEL:-warning}
+
+      # Idempotent (firstOrCreate throughout) — safe to leave on for the
+      # evaluation so the demo organisation and logins always exist.
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+
+      TZ: ${TZ:-Africa/Dar_es_Salaam}
+    volumes:
+      - storage:/var/www/html/storage/app/public
+    networks: [internal]
+
+  web:
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_OWNER}/library-web:${IMAGE_TAG:-latest}
+    container_name: library-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      # 80 and 8080 belong to DSpace and 8081 to LIBIS on this box, so this
+      # stack takes 8082 by default.
+      - "127.0.0.1:${WEB_PORT:-8082}:80"
+    volumes:
+      # Read-only: nginx serves uploaded media straight off the same volume
+      # the API writes it to.
+      - storage:/srv/storage:ro
+    networks: [internal]
+
+volumes:
+  pgdata:
+  storage:
+
+networks:
+  internal:
+    driver: bridge

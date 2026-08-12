@@ -1,7 +1,11 @@
 import axios from 'axios'
 
+// BASE_URL is '/' in dev and '/library/' in a production build, so the API
+// and any hard redirect below stay correct under either deployment path.
+const base = import.meta.env.BASE_URL
+
 const client = axios.create({
-  baseURL: '/api',
+  baseURL: `${base}api`,
   headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
 })
 
@@ -18,7 +22,7 @@ client.interceptors.response.use(
   (err) => {
     if (err.response?.status === 401) {
       localStorage.removeItem('auth_token')
-      window.location.href = '/admin/login'
+      window.location.href = `${base}admin/login`
     }
     return Promise.reject(err)
   },

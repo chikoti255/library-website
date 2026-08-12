@@ -1,0 +1,36 @@
+# Keeps the build context small and, more importantly, keeps host-generated
+# state out of the image.
+#
+# bootstrap/cache/*.php matters most: Laravel's cached package manifest is
+# written by the *dev* install and lists dev-only providers (Pail, Pint). Copied
+# into a --no-dev image it makes package:discover fail on a missing class.
+
+.git
+.github
+.gitignore
+.dockerignore
+
+# Dependencies and build output are produced inside the image.
+**/node_modules
+api/vendor
+web/dist
+
+# Host-generated Laravel state.
+api/bootstrap/cache/*.php
+api/storage/logs/*.log
+api/storage/framework/cache/data/*
+api/storage/framework/sessions/*
+api/storage/framework/views/*
+api/public/storage
+api/database/*.sqlite*
+
+# Secrets and local environment.
+.env
+.env.prod
+api/.env
+api/.env.backup
+api/.env.production
+
+# Local artefacts
+backups/
+*.md

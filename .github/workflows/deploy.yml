@@ -1,0 +1,223 @@
+name: CI/CD
+
+# Checks run for every push and PR. Images are built and deployed only for
+# main, so a branch can never reach the server.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # One deploy at a time; a newer push supersedes an in-flight run on a branch,
+  # but never cancels a run already deploying main.
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: ${{ github.repository_owner }}
+
+jobs:
+  # ---------------------------------------------------------------------
+  checks:
+    name: Build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- Frontend ----
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      # Reported but not blocking: the codebase currently has ~54 pre-existing
+      # eslint errors (mostly setState-in-effect and explicit `any`). Blocking
+      # on them would mean no deploy could ever go out until they are cleaned
+      # up. Flip this to blocking once the backlog is cleared — the value of
+      # the check is in the number going down, not in it being hidden.
+      - name: Lint web (non-blocking)
+        working-directory: web
+        continue-on-error: true
+        run: npm run lint
+
+      # Also type-checks (the build script runs `tsc -b` first) and proves the
+      # bundle still compiles with the production sub-path.
+      - name: Build web
+        working-directory: web
+        env:
+          VITE_BASE_PATH: /library/
+        run: npm run build
+
+      # ---- Backend ----
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          # exif is required by spatie/image; the rest match the runtime image.
+          extensions: exif, gd, zip, bcmath, intl, pdo_sqlite, pdo_pgsql
+          coverage: none
+
+      - name: Install API dependencies
+        working-directory: api
+        run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Test API
+        working-directory: api
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: ':memory:'
+        run: |
+          php artisan key:generate
+          php artisan test
+
+  # ---------------------------------------------------------------------
+  build:
+    name: Build & push images
+    needs: checks
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Images are tagged with the commit SHA so a deploy is traceable to an
+      # exact revision, and with `latest` so a manual `compose up` on the box
+      # gets the newest build.
+      - name: Build & push API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.api
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/library-api:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/library-api:latest
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      # The sub-path is compiled into the bundle, so it is a build argument.
+      - name: Build & push web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.web
+          push: true
+          build-args: |
+            VITE_BASE_PATH=/library/
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/library-web:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/library-web:latest
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
+
+  # ---------------------------------------------------------------------
+  deploy:
+    name: Deploy to libis-prod
+    needs: build
+    # Runs on the self-hosted runner inside the university network — the box is
+    # on a private address and is not reachable from GitHub-hosted runners.
+    runs-on: [self-hosted, library-prod]
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      # The env file holds the database password and APP_KEY, so it lives on the
+      # server (chmod 600) and is never in git or in Actions secrets.
+      - name: Check server environment file
+        run: |
+          if [ ! -f "$LIBRARY_ENV_FILE" ]; then
+            echo "::error::$LIBRARY_ENV_FILE not found on the runner host. Create it from .env.prod.example (see DEPLOYMENT.md)."
+            exit 1
+          fi
+        env:
+          LIBRARY_ENV_FILE: ${{ vars.LIBRARY_ENV_FILE || '/home/libis/library/.env.prod' }}
+
+      # Recorded before anything changes, so a failed deploy can go back to the
+      # exact image that was serving traffic a moment ago.
+      - name: Record currently deployed tag
+        id: previous
+        run: |
+          PREV=$(docker inspect --format='{{index .Config.Image}}' library-web 2>/dev/null | awk -F: '{print $NF}' || true)
+          echo "tag=${PREV:-}" >> "$GITHUB_OUTPUT"
+          echo "Previously deployed tag: ${PREV:-<none>}"
+
+      - name: Pull and start
+        env:
+          LIBRARY_ENV_FILE: ${{ vars.LIBRARY_ENV_FILE || '/home/libis/library/.env.prod' }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Shell environment wins over the env file in Compose, so IMAGE_TAG
+          # here pins this deploy to the commit that triggered it.
+          docker compose -f docker-compose.prod.yml --env-file "$LIBRARY_ENV_FILE" pull
+          docker compose -f docker-compose.prod.yml --env-file "$LIBRARY_ENV_FILE" up -d --remove-orphans
+
+      # The app is only actually deployed if it answers. This hits the same
+      # port the host nginx proxies to.
+      - name: Smoke test
+        id: smoke
+        env:
+          LIBRARY_ENV_FILE: ${{ vars.LIBRARY_ENV_FILE || '/home/libis/library/.env.prod' }}
+        run: |
+          set -uo pipefail
+          PORT=$(grep -E '^WEB_PORT=' "$LIBRARY_ENV_FILE" | cut -d= -f2 | tr -d '"' )
+          PORT=${PORT:-8082}
+          echo "Probing 127.0.0.1:$PORT"
+          for i in $(seq 1 30); do
+            API=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/library/api/public/en/config" || echo 000)
+            SPA=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/library/" || echo 000)
+            if [ "$API" = "200" ] && [ "$SPA" = "200" ]; then
+              echo "Healthy (api=$API spa=$SPA) after ${i} attempt(s)"
+              exit 0
+            fi
+            sleep 4
+          done
+          echo "::error::Smoke test failed (api=$API spa=$SPA)"
+          exit 1
+
+      # Only runs when the smoke test failed and there is a known-good tag.
+      - name: Roll back on failure
+        if: failure() && steps.previous.outputs.tag != ''
+        env:
+          LIBRARY_ENV_FILE: ${{ vars.LIBRARY_ENV_FILE || '/home/libis/library/.env.prod' }}
+          IMAGE_TAG: ${{ steps.previous.outputs.tag }}
+        run: |
+          echo "::warning::Deploy failed — rolling back to $IMAGE_TAG"
+          docker compose -f docker-compose.prod.yml --env-file "$LIBRARY_ENV_FILE" up -d --remove-orphans
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "### Library website deploy"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Previous tag | \`${{ steps.previous.outputs.tag || 'none' }}\` |"
+            echo "| Result | ${{ job.status }} |"
+            echo "| URL | http://192.168.13.249/library |"
+          } >> "$GITHUB_STEP_SUMMARY"

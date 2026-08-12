@@ -67,6 +67,10 @@ const pageFields = [
   { key: 'body', label: 'Body (HTML)', multiline: true },
 ]
 
+// Vite's BASE_URL is '/' in dev and '/library/' in a production build (set via
+// VITE_BASE_PATH). React Router wants it without the trailing slash.
+const basename = import.meta.env.BASE_URL.replace(/\/$/, '') || '/'
+
 export const router = createBrowserRouter([
   { path: '/', element: <Navigate to="/en" replace /> },
 
@@ -116,4 +120,4 @@ export const router = createBrowserRouter([
       { path: 'users', element: <UsersPage /> },
     ],
   },
-])
+], { basename })
