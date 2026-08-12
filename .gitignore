@@ -1,0 +1,13 @@
+# Root-level ignores. The api/ and web/ directories keep their own
+# framework-generated .gitignore files; this file covers the repo as a whole.
+
+# Production environment file lives only on the server, never in git.
+.env
+.env.prod
+
+# Local backups produced by deploy/backup.sh
+/backups/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
