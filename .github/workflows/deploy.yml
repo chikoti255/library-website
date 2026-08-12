@@ -74,6 +74,9 @@ jobs:
           DB_CONNECTION: sqlite
           DB_DATABASE: ':memory:'
         run: |
+          # key:generate writes the key into .env, which is deliberately not in
+          # git — without this copy the command fails on a missing file.
+          cp .env.example .env
           php artisan key:generate
           php artisan test
 
